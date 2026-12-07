@@ -1,11 +1,12 @@
 
 import streamlit as st
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 
-# ============================================================
-# 1. PAGE CONFIGURATION
-# ============================================================
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="pH Control Module - Digital Twin",
@@ -19,1067 +20,573 @@ st.caption(
     "Process Instrumentation & Control Lab"
 )
 
-# ============================================================
-# 2. CHEMICAL EQUILIBRIUM CONSTANTS
-#    Values approximately at 25 degrees C
-# ============================================================
+st.markdown("""
+This model represents a **batch neutralization process**:
+water filling → acid addition → controlled base addition.
+""")
 
-KW = 1.0e-14
+# --------------------------------------------------
+# CHEMICAL EQUILIBRIUM MODEL
+# --------------------------------------------------
 
-ACID_DATA = {
-    "Formic acid (HCOOH)": {
-        "type": "weak_monoprotic",
-        "Ka": 1.77e-4
-    },
-    "Acetic acid (CH3COOH)": {
-        "type": "weak_monoprotic",
-        "Ka": 1.75e-5
-    },
-    "Hydrochloric acid (HCl)": {
-        "type": "strong_monoprotic"
-    },
-    "Sulfuric acid (H2SO4)": {
-        "type": "diprotic",
-        "Ka2": 1.2e-2
-    }
-}
+KA = 1.77e-4       # Formic acid dissociation constant at ~25°C
+KW = 1.0e-14       # Water dissociation constant
 
-# ============================================================
-# 3. CHEMICAL EQUILIBRIUM SOLVER
-# ============================================================
 
-def charge_balance_residual(log_h, acid_total, sodium_total, acid_name):
+def calculate_pH(total_acid, sodium_concentration):
     """
-    Calculates the electroneutrality residual.
+    Calculate pH from the charge balance for formic acid + NaOH.
 
-    acid_total:
-        Total analytical acid concentration (mol/L).
-
-    sodium_total:
-        Total sodium concentration (mol/L).
-
-    log_h:
-        log10 of hydrogen-ion concentration.
+    total_acid: analytical formic acid concentration (mol/L)
+    sodium_concentration: sodium concentration (mol/L)
     """
 
-    h = 10.0 ** log_h
-    oh = KW / h
+    if total_acid <= 0 and sodium_concentration <= 0:
+        return 7.0
 
-    acid_type = ACID_DATA[acid_name]["type"]
+    # Charge balance:
+    # H + Na = Kw/H + (CA*Ka)/(Ka + H)
 
-    if acid_type == "weak_monoprotic":
+    def charge_balance(h):
+        return (
+            h + sodium_concentration
+            - KW / h
+            - total_acid * KA / (KA + h)
+        )
 
-        ka = ACID_DATA[acid_name]["Ka"]
-
-        # Concentration of dissociated acid anion
-        acid_anion = acid_total * ka / (ka + h)
-
-        negative_charge = oh + acid_anion
-
-    elif acid_type == "strong_monoprotic":
-
-        # Strong acid is treated as completely dissociated
-        negative_charge = oh + acid_total
-
-    elif acid_type == "diprotic":
-
-        ka2 = ACID_DATA[acid_name]["Ka2"]
-
-        # First dissociation is assumed complete.
-        # Calculate second dissociation of bisulfate.
-        hso4 = acid_total * h / (h + ka2)
-        so4 = acid_total * ka2 / (h + ka2)
-
-        negative_charge = oh + hso4 + 2.0 * so4
-
-    else:
-        raise ValueError("Unsupported acid type.")
-
-    positive_charge = h + sodium_total
-
-    return positive_charge - negative_charge
-
-
-def calculate_ph(acid_total, sodium_total, acid_name):
-    """
-    Calculates pH by solving the electroneutrality equation
-    using bisection in log10 hydrogen-ion concentration.
-
-    This avoids selecting an arbitrary polynomial root.
-    """
-
-    if acid_total < 0 or sodium_total < 0:
-        raise ValueError("Concentrations cannot be negative.")
-
-    low = -16.0
+    # Bisection over a logarithmic hydrogen-ion range
+    low = 1e-16
     high = 1.0
 
-    f_low = charge_balance_residual(
-        low, acid_total, sodium_total, acid_name
-    )
+    for _ in range(150):
+        mid = (low + high) / 2
 
-    f_high = charge_balance_residual(
-        high, acid_total, sodium_total, acid_name
-    )
-
-    if f_low * f_high > 0:
-        raise ValueError(
-            "Could not bracket the hydrogen-ion concentration."
-        )
-
-    for _ in range(120):
-
-        mid = (low + high) / 2.0
-
-        f_mid = charge_balance_residual(
-            mid, acid_total, sodium_total, acid_name
-        )
-
-        if f_mid > 0:
+        if charge_balance(mid) > 0:
             high = mid
         else:
             low = mid
 
-    log_h = (low + high) / 2.0
+    h = (low + high) / 2
+    return -np.log10(h)
 
-    return -log_h
 
+# --------------------------------------------------
+# SIDEBAR: PROCESS PARAMETERS
+# --------------------------------------------------
 
-# ============================================================
-# 4. TANK MATERIAL BALANCES
-# ============================================================
+st.sidebar.header("1. Tank and Preparation")
 
-def tank_balance(
-    acid_total,
-    sodium_total,
-    acid_feed_flow,
-    base_feed_flow,
-    water_flow,
-    acid_feed_conc,
-    base_feed_conc,
-    tank_volume
-):
-    """
-    Dynamic balances for:
-    1. Total analytical acid component
-    2. Total sodium concentration
-
-    Assumptions:
-    - Perfect mixing
-    - Constant tank volume
-    - Outlet flow equals total inlet flow
-    """
-
-    total_flow = (
-        acid_feed_flow
-        + base_feed_flow
-        + water_flow
-    )
-
-    d_acid_dt = (
-        acid_feed_flow * acid_feed_conc
-        - total_flow * acid_total
-    ) / tank_volume
-
-    d_sodium_dt = (
-        base_feed_flow * base_feed_conc
-        - total_flow * sodium_total
-    ) / tank_volume
-
-    return d_acid_dt, d_sodium_dt
-
-
-# ============================================================
-# 5. CONTROL PERFORMANCE METRICS
-# ============================================================
-
-def calculate_performance(time, pv, sv, initial_ph, step_time, tolerance):
-    """
-    Calculates rise time, settling time, overshoot and
-    final steady-state error for a setpoint step.
-    """
-
-    target = sv[-1]
-    step_size = target - initial_ph
-
-    step_index = int(np.argmin(np.abs(time - step_time)))
-
-    if abs(step_size) < 1e-9:
-        rise_time = None
-        overshoot = 0.0
-    else:
-        if step_size > 0:
-            level_10 = initial_ph + 0.10 * step_size
-            level_90 = initial_ph + 0.90 * step_size
-
-            crossing_10 = np.where(
-                pv[step_index:] >= level_10
-            )[0]
-
-            crossing_90 = np.where(
-                pv[step_index:] >= level_90
-            )[0]
-
-            peak = np.max(pv[step_index:])
-
-            overshoot = max(
-                0.0,
-                (peak - target) / abs(step_size) * 100.0
-            )
-
-        else:
-            level_10 = initial_ph + 0.10 * step_size
-            level_90 = initial_ph + 0.90 * step_size
-
-            crossing_10 = np.where(
-                pv[step_index:] <= level_10
-            )[0]
-
-            crossing_90 = np.where(
-                pv[step_index:] <= level_90
-            )[0]
-
-            minimum = np.min(pv[step_index:])
-
-            overshoot = max(
-                0.0,
-                (target - minimum) / abs(step_size) * 100.0
-            )
-
-        if len(crossing_10) and len(crossing_90):
-            t10 = time[step_index + crossing_10[0]]
-            t90 = time[step_index + crossing_90[0]]
-            rise_time = max(0.0, t90 - t10)
-        else:
-            rise_time = None
-
-    # Settling time: all remaining samples must stay
-    # inside the specified tolerance around the target.
-    within_band = np.abs(pv[step_index:] - target) <= tolerance
-
-    remaining_within = np.flip(
-        np.logical_and.accumulate(np.flip(within_band))
-    )
-
-    settling_indices = np.where(remaining_within)[0]
-
-    if len(settling_indices):
-        settling_time = (
-            time[step_index + settling_indices[0]] - step_time
-        )
-    else:
-        settling_time = None
-
-    final_error = target - pv[-1]
-
-    return {
-        "rise_time": rise_time,
-        "settling_time": settling_time,
-        "overshoot": overshoot,
-        "final_error": final_error
-    }
-
-
-# ============================================================
-# 6. COMPLETE PROCESS SIMULATION
-# ============================================================
-
-def run_simulation(
-    acid_name,
-    acid_feed_conc,
-    base_feed_conc,
-    initial_acid,
-    initial_sodium,
-    target_ph,
-    simulation_duration,
-    kp,
-    ki,
-    kd,
-    controller_type,
-    acid_speed,
-    water_on,
-    water_flow_rate,
-    tank_volume,
-    acid_flow_per_rev,
-    base_flow_max,
-    setpoint_step_time
-):
-
-    dt = 1.0
-
-    steps = int(simulation_duration / dt) + 1
-
-    time = np.arange(steps) * dt
-
-    # Initial chemical composition
-    acid_total = initial_acid
-    sodium_total = initial_sodium
-
-    initial_ph = calculate_ph(
-        acid_total,
-        sodium_total,
-        acid_name
-    )
-
-    # Pump flow rates
-    acid_flow = acid_flow_per_rev * acid_speed
-
-    water_flow = water_flow_rate if water_on else 0.0
-
-    # Controller memory
-    integral = 0.0
-    previous_pv = initial_ph
-
-    # Output histories
-    ph_history = np.zeros(steps)
-    sv_history = np.zeros(steps)
-    acid_history = np.zeros(steps)
-    sodium_history = np.zeros(steps)
-    base_output_history = np.zeros(steps)
-    base_flow_history = np.zeros(steps)
-
-    for i in range(steps):
-
-        # Calculate pH from current chemical composition
-        pv = calculate_ph(
-            acid_total,
-            sodium_total,
-            acid_name
-        )
-
-        # Initially hold the original pH, then apply a setpoint step
-        if time[i] < setpoint_step_time:
-            sv = initial_ph
-        else:
-            sv = target_ph
-
-        error = sv - pv
-
-        # Derivative on measurement to avoid derivative kick
-        if controller_type == "PID":
-            derivative = -kd * (pv - previous_pv) / dt
-        else:
-            derivative = 0.0
-
-        # Integral contribution
-        if controller_type in ["PI", "PID"]:
-            integral_candidate = integral + error * dt
-            raw_candidate = (
-                kp * error
-                + ki * integral_candidate
-                + derivative
-            )
-        else:
-            integral_candidate = integral
-            raw_candidate = kp * error
-
-        # Controller output saturation
-        saturated_candidate = np.clip(raw_candidate, 0.0, 1.0)
-
-        # Conditional integration anti-windup
-        if controller_type in ["PI", "PID"]:
-
-            if (
-                0.0 <= raw_candidate <= 1.0
-                or (raw_candidate > 1.0 and error < 0)
-                or (raw_candidate < 0.0 and error > 0)
-            ):
-                integral = integral_candidate
-
-            # Recalculate output using accepted integral
-            raw_output = (
-                kp * error
-                + ki * integral
-                + derivative
-            )
-
-        else:
-            raw_output = kp * error
-
-        # Normalized controller output, 0 to 1
-        controller_output = np.clip(raw_output, 0.0, 1.0)
-
-        # Instantaneous base pump model
-        base_flow = controller_output * base_flow_max
-
-        # Record current values
-        ph_history[i] = pv
-        sv_history[i] = sv
-        acid_history[i] = acid_total
-        sodium_history[i] = sodium_total
-        base_output_history[i] = controller_output * 100.0
-        base_flow_history[i] = base_flow
-
-        previous_pv = pv
-
-        # Integrate tank balances
-        if i < steps - 1:
-
-            d_acid, d_sodium = tank_balance(
-                acid_total,
-                sodium_total,
-                acid_flow,
-                base_flow,
-                water_flow,
-                acid_feed_conc,
-                base_feed_conc,
-                tank_volume
-            )
-
-            acid_total += d_acid * dt
-            sodium_total += d_sodium * dt
-
-            # Prevent small numerical negative concentrations
-            acid_total = max(0.0, acid_total)
-            sodium_total = max(0.0, sodium_total)
-
-    return {
-        "time": time,
-        "sv": sv_history,
-        "pv": ph_history,
-        "acid": acid_history,
-        "sodium": sodium_history,
-        "base_output": base_output_history,
-        "base_flow": base_flow_history,
-        "initial_ph": initial_ph,
-        "final_acid": acid_total,
-        "final_sodium": sodium_total
-    }
-
-
-# ============================================================
-# 7. SIDEBAR: CHEMICAL SYSTEM
-# ============================================================
-
-st.sidebar.header("🧪 Chemical System")
-
-acid_name = st.sidebar.selectbox(
-    "Select Acid",
-    list(ACID_DATA.keys()),
-    index=0
-)
-
-st.sidebar.write("Base: Sodium hydroxide (NaOH)")
-
-st.sidebar.subheader("Feed Concentrations")
-
-acid_feed_conc = st.sidebar.number_input(
-    "Acid feed concentration (mol/L)",
-    min_value=0.001,
-    max_value=1.0,
-    value=0.1,
-    step=0.01,
-    format="%.4f"
-)
-
-base_feed_conc = st.sidebar.number_input(
-    "NaOH feed concentration (mol/L)",
-    min_value=0.001,
-    max_value=1.0,
-    value=0.1,
-    step=0.01,
-    format="%.4f"
-)
-
-st.sidebar.caption(
-    "For H2SO4, acid concentration means mol/L of H2SO4 formula units."
-)
-
-st.sidebar.caption("Equilibrium temperature: 25°C (fixed in this version).")
-
-
-# ============================================================
-# 8. SIDEBAR: INITIAL CONDITIONS
-# ============================================================
-
-st.sidebar.header("⚗️ Initial Tank Conditions")
-
-initial_acid = st.sidebar.number_input(
-    "Initial total acid concentration (mol/L)",
-    min_value=0.0,
-    max_value=1.0,
-    value=0.0132,
-    step=0.001,
-    format="%.5f"
-)
-
-initial_sodium = st.sidebar.number_input(
-    "Initial total sodium concentration (mol/L)",
-    min_value=0.0,
-    max_value=1.0,
-    value=0.0,
-    step=0.001,
-    format="%.5f"
-)
-
-tank_volume = st.sidebar.number_input(
-    "Effective tank volume (L)",
-    min_value=0.1,
-    max_value=20.0,
-    value=2.0,
+tank_capacity = st.sidebar.number_input(
+    "Estimated maximum tank capacity (L)",
+    min_value=1.0,
+    max_value=100.0,
+    value=10.0,
     step=0.5
 )
 
-
-# ============================================================
-# 9. SIDEBAR: PROCESS PARAMETERS
-# ============================================================
-
-st.sidebar.header("⚙️ Pump & Process Parameters")
-
-water_on = st.sidebar.toggle(
-    "Water Pump (ON/OFF)",
-    value=True
-)
-
-water_flow_rate = st.sidebar.number_input(
-    "Water flow rate (L/s)",
-    min_value=0.0,
-    max_value=0.02,
-    value=0.002,
-    step=0.0005,
-    format="%.5f"
-)
-
-acid_speed = st.sidebar.slider(
-    "Acid Pump Speed (rev/sec)",
-    min_value=0.0,
-    max_value=2.0,
-    value=1.0,
+initial_water = st.sidebar.slider(
+    "Initial water volume (L)",
+    min_value=0.1,
+    max_value=float(tank_capacity),
+    value=min(2.0, float(tank_capacity)),
     step=0.1
 )
 
-acid_flow_per_rev = st.sidebar.number_input(
-    "Acid flow per rev/sec (L/s)",
-    min_value=0.0,
-    max_value=0.002,
-    value=0.000304,
-    step=0.00001,
-    format="%.6f"
-)
-
-base_flow_max = st.sidebar.number_input(
-    "Maximum Base Pump Flow (L/s)",
-    min_value=0.00001,
-    max_value=0.01,
-    value=0.0006,
-    step=0.0001,
-    format="%.6f"
-)
-
-st.sidebar.caption("Base pump response: instantaneous, matching the initial Simulink model.")
-
-
-# ============================================================
-# 10. SIDEBAR: CONTROLLER
-# ============================================================
-
-st.sidebar.header("🎛️ Controller Settings")
-
-controller_type = st.sidebar.selectbox(
-    "Controller Type",
-    ["P", "PI", "PID"],
-    index=1
-)
-
-target_ph = st.sidebar.slider(
-    "Set Value (SV) - Target pH",
-    min_value=0.0,
-    max_value=14.0,
-    value=4.0,
-    step=0.05
-)
-
-kp = st.sidebar.number_input(
-    "Proportional Gain (Kp)",
-    min_value=0.0,
-    max_value=2.0,
-    value=0.12,
-    step=0.01,
-    format="%.4f"
-)
-
-ki = st.sidebar.number_input(
-    "Integral Gain (Ki)",
-    min_value=0.0,
+water_flow = st.sidebar.number_input(
+    "Water pump flow rate (L/s)",
+    min_value=0.0001,
     max_value=0.05,
-    value=0.00025,
-    step=0.00005,
+    value=0.002,
     format="%.5f"
 )
 
-kd = st.sidebar.number_input(
-    "Derivative Gain (Kd)",
-    min_value=0.0,
-    max_value=1.0,
-    value=0.0,
-    step=0.01,
-    format="%.4f"
-)
+st.sidebar.header("2. Acid Addition")
 
-st.sidebar.caption(
-    "Controller output is clamped between 0% and 100%. "
-    "Conditional integration provides anti-windup."
-)
-
-
-# ============================================================
-# 11. SIDEBAR: SIMULATION SETTINGS
-# ============================================================
-
-st.sidebar.header("⏱️ Simulation Settings")
-
-simulation_duration = st.sidebar.slider(
-    "Simulation Duration (seconds)",
-    min_value=500,
-    max_value=4000,
-    value=3000,
-    step=100
-)
-
-setpoint_step_time = st.sidebar.number_input(
-    "Setpoint step time (seconds)",
-    min_value=0,
-    max_value=500,
-    value=30,
-    step=5
-)
-
-tolerance = st.sidebar.number_input(
-    "Settling tolerance (pH units)",
-    min_value=0.01,
-    max_value=0.5,
-    value=0.05,
+acid_concentration = st.sidebar.number_input(
+    "Formic acid feed concentration (mol/L)",
+    min_value=0.001,
+    max_value=2.0,
+    value=0.1,
     step=0.01
 )
 
+acid_flow = st.sidebar.number_input(
+    "Acid pump flow rate (L/s)",
+    min_value=0.00001,
+    max_value=0.01,
+    value=0.000304,
+    format="%.6f"
+)
 
-# ============================================================
-# 12. RUN SIMULATION
-# ============================================================
+acid_duration = st.sidebar.number_input(
+    "Acid pump operating time (seconds)",
+    min_value=1,
+    max_value=20000,
+    value=1800,
+    step=60
+)
 
-try:
+st.sidebar.header("3. Base Neutralization")
 
-    result = run_simulation(
-        acid_name=acid_name,
-        acid_feed_conc=acid_feed_conc,
-        base_feed_conc=base_feed_conc,
-        initial_acid=initial_acid,
-        initial_sodium=initial_sodium,
-        target_ph=target_ph,
-        simulation_duration=simulation_duration,
-        kp=kp,
-        ki=ki,
-        kd=kd,
-        controller_type=controller_type,
-        acid_speed=acid_speed,
-        water_on=water_on,
-        water_flow_rate=water_flow_rate,
-        tank_volume=tank_volume,
-        acid_flow_per_rev=acid_flow_per_rev,
-        base_flow_max=base_flow_max,
-        setpoint_step_time=setpoint_step_time
-    )
+base_concentration = st.sidebar.number_input(
+    "NaOH feed concentration (mol/L)",
+    min_value=0.001,
+    max_value=2.0,
+    value=0.1,
+    step=0.01
+)
 
-except Exception as error:
+base_flow_max = st.sidebar.number_input(
+    "Maximum base pump flow rate (L/s)",
+    min_value=0.00001,
+    max_value=0.01,
+    value=0.0006,
+    format="%.6f"
+)
 
-    st.error(f"Simulation error: {error}")
+target_pH = st.sidebar.slider(
+    "Target pH",
+    min_value=2.0,
+    max_value=12.0,
+    value=7.0,
+    step=0.1
+)
+
+control_duration = st.sidebar.number_input(
+    "Maximum neutralization time (seconds)",
+    min_value=60,
+    max_value=20000,
+    value=5000,
+    step=100
+)
+
+st.sidebar.header("4. PI Controller")
+
+kp = st.sidebar.number_input(
+    "Proportional gain (Kp)",
+    min_value=0.0,
+    max_value=10.0,
+    value=0.12,
+    format="%.5f"
+)
+
+ki = st.sidebar.number_input(
+    "Integral gain (Ki)",
+    min_value=0.0,
+    max_value=0.1,
+    value=0.00025,
+    format="%.6f"
+)
+
+dt = st.sidebar.select_slider(
+    "Simulation time step (seconds)",
+    options=[0.5, 1.0, 2.0, 5.0],
+    value=1.0
+)
+
+# --------------------------------------------------
+# MODEL VALIDATION
+# --------------------------------------------------
+
+acid_volume_requested = acid_flow * acid_duration
+
+if initial_water >= tank_capacity:
+    st.error("Initial water volume must be below tank capacity.")
     st.stop()
 
-
-# ============================================================
-# 13. EXTRACT RESULTS
-# ============================================================
-
-time = result["time"]
-pv = result["pv"]
-sv = result["sv"]
-
-initial_ph = result["initial_ph"]
-
-final_ph = pv[-1]
-final_sv = sv[-1]
-final_error = final_sv - final_ph
-
-final_base_output = result["base_output"][-1]
-final_base_flow = result["base_flow"][-1]
-
-metrics = calculate_performance(
-    time,
-    pv,
-    sv,
-    initial_ph,
-    setpoint_step_time,
-    tolerance
-)
-
-
-# ============================================================
-# 14. CONTROL STATUS AND CHEMICAL STATUS
-# ============================================================
-
-last_window = min(60, len(pv))
-
-is_at_setpoint = np.all(
-    np.abs(pv[-last_window:] - final_sv) <= tolerance
-)
-
-if is_at_setpoint:
-
-    control_status = "At Setpoint"
-
-elif final_base_output >= 99.5 and final_error > tolerance:
-
-    control_status = "Base Pump Saturated"
-
-elif final_error > tolerance:
-
-    control_status = "Below Target"
-
-elif final_error < -tolerance:
-
-    control_status = "Above Target"
-
-else:
-
-    control_status = "Approaching Target"
-
-
-if final_ph < 6.95:
-    chemical_status = "Acidic"
-elif final_ph > 7.05:
-    chemical_status = "Alkaline"
-else:
-    chemical_status = "Approximately Neutral"
-
-
-# ============================================================
-# 15. MAIN DASHBOARD METRICS
-# ============================================================
-
-st.subheader("Process Overview")
-
-col1, col2, col3, col4 = st.columns(4)
-
-col1.metric(
-    "Initial pH",
-    f"{initial_ph:.3f}"
-)
-
-col2.metric(
-    "Present Value (PV)",
-    f"{final_ph:.3f}",
-    delta=f"{final_error:.3f} pH error"
-)
-
-col3.metric(
-    "Base Pump Output",
-    f"{final_base_output:.2f}%"
-)
-
-col4.metric(
-    "Chemical Condition",
-    chemical_status
-)
-
-col5, col6, col7, col8 = st.columns(4)
-
-col5.metric(
-    "Target pH",
-    f"{target_ph:.2f}"
-)
-
-col6.metric(
-    "Control Status",
-    control_status
-)
-
-col7.metric(
-    "Base Flow Rate",
-    f"{final_base_flow * 1000:.4f} mL/s"
-)
-
-col8.metric(
-    "Simulation Duration",
-    f"{simulation_duration} s"
-)
-
-
-# ============================================================
-# 16. PERFORMANCE METRICS
-# ============================================================
-
-st.subheader("Control Performance")
-
-p1, p2, p3, p4 = st.columns(4)
-
-p1.metric(
-    "Rise Time",
-    "Not reached" if metrics["rise_time"] is None
-    else f'{metrics["rise_time"]:.1f} s'
-)
-
-p2.metric(
-    "Settling Time",
-    "Not settled" if metrics["settling_time"] is None
-    else f'{metrics["settling_time"]:.1f} s'
-)
-
-p3.metric(
-    "Overshoot",
-    f'{metrics["overshoot"]:.2f}%'
-)
-
-p4.metric(
-    "Final Error",
-    f'{metrics["final_error"]:.4f} pH'
-)
-
-
-# ============================================================
-# 17. TABS FOR GRAPHS AND MODEL INFORMATION
-# ============================================================
-
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📈 pH Response",
-    "⚙️ Controller & Pumps",
-    "🧪 Chemical Composition",
-    "ℹ️ Model Information"
-])
-
-
-# ============================================================
-# TAB 1: pH RESPONSE
-# ============================================================
-
-with tab1:
-
-    fig_ph = go.Figure()
-
-    fig_ph.add_trace(
-        go.Scatter(
-            x=time,
-            y=sv,
-            mode="lines",
-            name="Setpoint (SV)",
-            line=dict(color="orange", width=2, dash="dash")
-        )
+if initial_water + acid_volume_requested >= tank_capacity:
+    st.warning(
+        "The requested water and acid volumes approach or exceed "
+        "the estimated tank capacity. Acid addition will stop at "
+        "the tank limit."
     )
 
-    fig_ph.add_trace(
-        go.Scatter(
-            x=time,
-            y=pv,
-            mode="lines",
-            name="Process Variable (PV)",
-            line=dict(color="#0072B2", width=3)
+# --------------------------------------------------
+# SIMULATION
+# --------------------------------------------------
+
+if st.button("Run Batch Neutralization Simulation", type="primary"):
+
+    # State variables
+    volume = 0.0             # L
+    acid_moles = 0.0         # mol
+    sodium_moles = 0.0       # mol
+
+    time = 0.0
+    integral_error = 0.0
+
+    records = []
+
+    def get_state_pH():
+        if volume <= 0:
+            return 7.0
+
+        ca = acid_moles / volume
+        cna = sodium_moles / volume
+
+        return calculate_pH(ca, cna)
+
+    def record(stage, base_output=0.0):
+        pH_value = get_state_pH()
+
+        ca = acid_moles / volume if volume > 0 else 0.0
+        cna = sodium_moles / volume if volume > 0 else 0.0
+
+        records.append({
+            "Time (s)": time,
+            "Stage": stage,
+            "Volume (L)": volume,
+            "Acid concentration (mol/L)": ca,
+            "Sodium concentration (mol/L)": cna,
+            "pH": pH_value,
+            "Base pump output (%)": 100 * base_output
+        })
+
+    # ----------------------------------------------
+    # STAGE 1: WATER FILLING
+    # ----------------------------------------------
+
+    record("Initial")
+
+    while volume < initial_water:
+        step_volume = min(
+            water_flow * dt,
+            initial_water - volume,
+            tank_capacity - volume
         )
+
+        if step_volume <= 0:
+            break
+
+        volume += step_volume
+        time += dt
+        record("Water filling")
+
+    # ----------------------------------------------
+    # STAGE 2: ACID ADDITION
+    # ----------------------------------------------
+
+    acid_time = 0.0
+
+    while acid_time < acid_duration:
+        remaining_time = min(dt, acid_duration - acid_time)
+
+        step_volume = min(
+            acid_flow * remaining_time,
+            tank_capacity - volume
+        )
+
+        if step_volume <= 0:
+            break
+
+        volume += step_volume
+        acid_moles += step_volume * acid_concentration
+
+        acid_time += remaining_time
+        time += remaining_time
+
+        record("Acid addition")
+
+    initial_pH = get_state_pH()
+    volume_after_acid = volume
+
+    # ----------------------------------------------
+    # STAGE 3: PI-CONTROLLED BASE ADDITION
+    # ----------------------------------------------
+
+    neutralization_time = 0.0
+    reached_setpoint = False
+    tank_limit_reached = False
+
+    while neutralization_time < control_duration:
+
+        current_pH = get_state_pH()
+        error = target_pH - current_pH
+
+        # PI controller
+        proportional = kp * error
+        raw_output = proportional + ki * integral_error
+
+        # Saturation
+        output = np.clip(raw_output, 0.0, 1.0)
+
+        # Conditional integration anti-windup
+        if (
+            (0.0 < raw_output < 1.0)
+            or (raw_output >= 1.0 and error < 0)
+            or (raw_output <= 0.0 and error > 0)
+        ):
+            integral_error += error * dt
+
+        # Recalculate output after integral update
+        raw_output = kp * error + ki * integral_error
+        output = np.clip(raw_output, 0.0, 1.0)
+
+        requested_base_volume = (
+            output * base_flow_max * dt
+        )
+
+        available_volume = tank_capacity - volume
+
+        step_base_volume = min(
+            requested_base_volume,
+            available_volume
+        )
+
+        if step_base_volume <= 0:
+            tank_limit_reached = True
+            break
+
+        # Add base
+        volume += step_base_volume
+        sodium_moles += (
+            step_base_volume * base_concentration
+        )
+
+        time += dt
+        neutralization_time += dt
+
+        record("Neutralization", output)
+
+        # Setpoint reached within tolerance
+        if abs(get_state_pH() - target_pH) <= 0.02:
+            reached_setpoint = True
+            break
+
+    # ----------------------------------------------
+    # RESULTS
+    # ----------------------------------------------
+
+    df = pd.DataFrame(records)
+
+    final_pH = get_state_pH()
+    final_volume = volume
+    final_base_volume = final_volume - volume_after_acid
+
+    st.success("Simulation completed.")
+
+    if reached_setpoint:
+        st.success("The target pH was reached within ±0.02 pH units.")
+    elif tank_limit_reached:
+        st.error("Tank capacity limit reached before completing control.")
+    else:
+        st.warning(
+            "The target pH was not reached within the selected "
+            "neutralization time."
+        )
+
+    # ----------------------------------------------
+    # PERFORMANCE METRICS
+    # ----------------------------------------------
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Initial pH",
+        f"{initial_pH:.3f}"
     )
 
-    fig_ph.add_vline(
-        x=setpoint_step_time,
+    col2.metric(
+        "Final pH",
+        f"{final_pH:.3f}",
+        delta=f"{final_pH - initial_pH:.3f}"
+    )
+
+    col3.metric(
+        "Final tank volume",
+        f"{final_volume:.3f} L"
+    )
+
+    col4.metric(
+        "Base added",
+        f"{final_base_volume:.3f} L"
+    )
+
+    # ----------------------------------------------
+    # PROCESS SUMMARY
+    # ----------------------------------------------
+
+    st.subheader("Process Summary")
+
+    summary = pd.DataFrame({
+        "Parameter": [
+            "Initial water volume",
+            "Acid volume added",
+            "Base volume added",
+            "Total final volume",
+            "Initial pH after acid addition",
+            "Final pH",
+            "Target pH",
+            "Final acid concentration",
+            "Final sodium concentration",
+            "Neutralization time"
+        ],
+        "Value": [
+            f"{initial_water:.3f} L",
+            f"{volume_after_acid - initial_water:.3f} L",
+            f"{final_base_volume:.3f} L",
+            f"{final_volume:.3f} L",
+            f"{initial_pH:.4f}",
+            f"{final_pH:.4f}",
+            f"{target_pH:.2f}",
+            f"{acid_moles / volume:.6f} mol/L",
+            f"{sodium_moles / volume:.6f} mol/L",
+            f"{neutralization_time:.1f} s"
+        ]
+    })
+
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+
+    # ----------------------------------------------
+    # GRAPH 1: pH RESPONSE
+    # ----------------------------------------------
+
+    st.subheader("1. pH Response")
+
+    fig1 = go.Figure()
+
+    fig1.add_trace(go.Scatter(
+        x=df["Time (s)"],
+        y=df["pH"],
+        mode="lines",
+        name="Simulated pH"
+    ))
+
+    fig1.add_hline(
+        y=target_pH,
+        line_dash="dash",
+        annotation_text="Target pH"
+    )
+
+    fig1.add_vline(
+        x=df.loc[df["Stage"] == "Acid addition", "Time (s)"].max()
+        if (df["Stage"] == "Acid addition").any()
+        else 0,
         line_dash="dot",
-        line_color="gray",
-        annotation_text="Setpoint change"
+        annotation_text="Start of neutralization"
     )
 
-    fig_ph.update_layout(
-        title="Closed-Loop pH Response",
+    fig1.update_layout(
         xaxis_title="Time (seconds)",
         yaxis_title="pH",
-        height=500,
-        template="plotly_white",
         hovermode="x unified"
     )
 
-    st.plotly_chart(fig_ph, use_container_width=True)
+    st.plotly_chart(fig1, use_container_width=True)
 
-    st.caption(
-        "The blue line represents pH calculated from chemical "
-        "composition. The orange line represents the desired pH."
-    )
+    # ----------------------------------------------
+    # GRAPH 2: BASE PUMP OUTPUT
+    # ----------------------------------------------
 
+    st.subheader("2. Base Pump Controller Output")
 
-# ============================================================
-# TAB 2: CONTROLLER AND PUMP RESPONSE
-# ============================================================
+    fig2 = go.Figure()
 
-with tab2:
+    fig2.add_trace(go.Scatter(
+        x=df["Time (s)"],
+        y=df["Base pump output (%)"],
+        mode="lines",
+        name="Base pump output"
+    ))
 
-    fig_pump = go.Figure()
-
-    fig_pump.add_trace(
-        go.Scatter(
-            x=time,
-            y=result["base_output"],
-            mode="lines",
-            name="Base Pump Output (%)",
-            line=dict(color="#D62728", width=2)
-        )
-    )
-
-    fig_pump.update_layout(
-        title="Controller Output / Base Pump Demand",
+    fig2.update_layout(
         xaxis_title="Time (seconds)",
-        yaxis_title="Pump Output (%)",
-        yaxis=dict(range=[0, 105]),
-        height=400,
-        template="plotly_white"
+        yaxis_title="Pump output (%)",
+        yaxis_range=[0, 105]
     )
 
-    st.plotly_chart(fig_pump, use_container_width=True)
+    st.plotly_chart(fig2, use_container_width=True)
 
-    fig_flow = go.Figure()
+    # ----------------------------------------------
+    # GRAPH 3: TANK VOLUME
+    # ----------------------------------------------
 
-    fig_flow.add_trace(
-        go.Scatter(
-            x=time,
-            y=result["base_flow"] * 1000,
-            mode="lines",
-            name="Base Flow Rate",
-            line=dict(color="green", width=2)
-        )
+    st.subheader("3. Tank Volume")
+
+    fig3 = go.Figure()
+
+    fig3.add_trace(go.Scatter(
+        x=df["Time (s)"],
+        y=df["Volume (L)"],
+        mode="lines",
+        name="Tank volume"
+    ))
+
+    fig3.add_hline(
+        y=tank_capacity,
+        line_dash="dash",
+        annotation_text="Estimated tank capacity"
     )
 
-    fig_flow.update_layout(
-        title="Base Pump Flow Rate",
+    fig3.update_layout(
         xaxis_title="Time (seconds)",
-        yaxis_title="Base Flow (mL/s)",
-        height=400,
-        template="plotly_white"
+        yaxis_title="Liquid volume (L)"
     )
 
-    st.plotly_chart(fig_flow, use_container_width=True)
+    st.plotly_chart(fig3, use_container_width=True)
 
+    # ----------------------------------------------
+    # GRAPH 4: CHEMICAL CONCENTRATIONS
+    # ----------------------------------------------
 
-# ============================================================
-# TAB 3: CHEMICAL COMPOSITION
-# ============================================================
+    st.subheader("4. Chemical Concentrations")
 
-with tab3:
+    fig4 = go.Figure()
 
-    fig_conc = go.Figure()
+    fig4.add_trace(go.Scatter(
+        x=df["Time (s)"],
+        y=df["Acid concentration (mol/L)"],
+        mode="lines",
+        name="Total formic acid"
+    ))
 
-    fig_conc.add_trace(
-        go.Scatter(
-            x=time,
-            y=result["acid"],
-            mode="lines",
-            name="Total Acid Component",
-            line=dict(color="red", width=2)
-        )
-    )
+    fig4.add_trace(go.Scatter(
+        x=df["Time (s)"],
+        y=df["Sodium concentration (mol/L)"],
+        mode="lines",
+        name="Sodium"
+    ))
 
-    fig_conc.add_trace(
-        go.Scatter(
-            x=time,
-            y=result["sodium"],
-            mode="lines",
-            name="Total Sodium",
-            line=dict(color="blue", width=2)
-        )
-    )
-
-    fig_conc.update_layout(
-        title="Tank Chemical Composition",
+    fig4.update_layout(
         xaxis_title="Time (seconds)",
-        yaxis_title="Analytical Concentration (mol/L)",
-        height=450,
-        template="plotly_white",
+        yaxis_title="Concentration (mol/L)",
         hovermode="x unified"
     )
 
-    st.plotly_chart(fig_conc, use_container_width=True)
+    st.plotly_chart(fig4, use_container_width=True)
 
-    st.write("### Final Tank Composition")
+    # ----------------------------------------------
+    # DATA DOWNLOAD
+    # ----------------------------------------------
 
-    st.write({
-        "Acid component (mol/L)": round(result["final_acid"], 6),
-        "Total sodium (mol/L)": round(result["final_sodium"], 6)
-    })
+    st.subheader("Simulation Data")
 
-
-# ============================================================
-# TAB 4: MODEL INFORMATION
-# ============================================================
-
-with tab4:
-
-    st.subheader("Selected Chemical System")
-
-    st.write(f"**Acid:** {acid_name}")
-    st.write("**Base:** Sodium hydroxide (NaOH)")
-    st.write("**Temperature:** 25°C")
-    st.write("**Reactor:** Perfectly mixed CSTR")
-    st.write("**Pump response:** Instantaneous")
-    st.write(f"**Controller:** {controller_type}")
-    st.write("**Numerical method:** Explicit Euler integration")
-    st.write("**Time step:** 1 second")
-
-    st.subheader("Operating Conditions")
-
-    st.write({
-        "Acid feed concentration (mol/L)": acid_feed_conc,
-        "NaOH feed concentration (mol/L)": base_feed_conc,
-        "Initial acid concentration (mol/L)": initial_acid,
-        "Initial sodium concentration (mol/L)": initial_sodium,
-        "Initial calculated pH": round(initial_ph, 5),
-        "Tank volume (L)": tank_volume,
-        "Acid pump speed (rev/s)": acid_speed,
-        "Water pump": "ON" if water_on else "OFF",
-        "Water flow (L/s)": water_flow_rate if water_on else 0.0,
-        "Maximum base flow (L/s)": base_flow_max
-    })
-
-    st.subheader("Model Equations")
-
-    st.latex(
-        r"F_T=F_w+F_a+F_b"
+    st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True
     )
 
-    st.latex(
-        r"\frac{dC_A}{dt}="
-        r"\frac{F_aC_{A,in}-F_TC_A}{V}"
+    csv = df.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        "Download simulation results (CSV)",
+        data=csv,
+        file_name="batch_neutralization_results.csv",
+        mime="text/csv"
     )
 
-    st.latex(
-        r"\frac{dC_{Na}}{dt}="
-        r"\frac{F_bC_{B,in}-F_TC_{Na}}{V}"
-    )
-
-    st.latex(
-        r"u(t)=K_pe(t)+K_i\int e(t)\,dt"
-    )
-
-    st.latex(
-        r"F_b=uF_{b,\max},\qquad 0\leq u\leq1"
-    )
-
-    st.subheader("Model Assumptions")
-
-    st.markdown("""
-    - Perfect mixing inside the tank.
-    - Constant tank volume.
-    - Outlet flow equals total inlet flow.
-    - Water is treated as pure water.
-    - NaOH is treated as a fully dissociated strong base.
-    - Chemical equilibrium is assumed instantaneous.
-    - Acid/base activities are approximated by concentrations.
-    - Equilibrium constants are fixed at approximately 25°C.
-    - No additional buffer, salt, gas absorption or precipitation.
-    - Pump response is instantaneous.
-    - The pH sensor is ideal; sensor delay and noise are not included.
-    """)
-
-    st.warning(
-        "This is a mechanistic simulation model. It is not yet "
-        "connected to live laboratory sensors or pumps. Its predictions "
-        "must be validated against experimental measurements."
+else:
+    st.info(
+        "Adjust the process parameters in the sidebar, "
+        "then click **Run Batch Neutralization Simulation**."
     )
 
 st.divider()
 
 st.caption(
-    "PIEAS | Automated pH Control Module | "
-    "Mechanistic Simulation-Based Digital Twin Prototype"
+    "Model assumptions: ideal dilute solution, formic acid/NaOH "
+    "equilibrium, approximately 25°C, perfectly mixed tank, "
+    "and no continuous outlet during normal operation. "
+    "Pump rates and tank capacity require experimental calibration."
 )
