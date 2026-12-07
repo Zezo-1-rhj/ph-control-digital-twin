@@ -21,8 +21,8 @@ st.caption(
 )
 
 st.write(
-    "Batch neutralization model: water filling → acid addition "
-    "→ PI-controlled base addition."
+    "Batch process: water filling → acid addition → "
+    "PI-controlled NaOH addition."
 )
 
 # ==================================================
@@ -30,45 +30,34 @@ st.write(
 # ==================================================
 
 KA = 1.77e-4
-KW = 1.0e-14
+KW = 1e-14
 
 
-def calculate_pH(total_acid, sodium_concentration):
-    """
-    Formic acid / sodium hydroxide equilibrium.
+def calculate_pH(total_acid, sodium):
+    """Calculate pH using formic acid equilibrium and charge balance."""
 
-    Charge balance:
-    H + Na = Kw/H + CA*Ka/(Ka + H)
-    """
-
-    if total_acid <= 0 and sodium_concentration <= 0:
-        return 7.0
-
-    def charge_balance(h):
+    def balance(h):
         return (
-            h
-            + sodium_concentration
+            h + sodium
             - KW / h
             - total_acid * KA / (KA + h)
         )
 
-    low = 1e-16
-    high = 1.0
+    low, high = 1e-16, 1.0
 
     for _ in range(150):
         mid = (low + high) / 2
 
-        if charge_balance(mid) > 0:
+        if balance(mid) > 0:
             high = mid
         else:
             low = mid
 
-    hydrogen = (low + high) / 2
-    return -np.log10(hydrogen)
+    return -np.log10((low + high) / 2)
 
 
 # ==================================================
-# SIDEBAR: PROCESS INPUTS
+# SIDEBAR INPUTS
 # ==================================================
 
 st.sidebar.header("1. Tank and Water")
@@ -141,11 +130,11 @@ base_flow_max = st.sidebar.number_input(
     format="%.6f"
 )
 
-target_pH = st.sidebar.slider(
+target_pH = st.sidebar.number_input(
     "Target pH",
     min_value=2.0,
     max_value=12.0,
-    value=7.0,
+    value=5.4,
     step=0.1
 )
 
@@ -176,20 +165,35 @@ ki = st.sidebar.number_input(
 )
 
 dt = st.sidebar.select_slider(
-    "Controller simulation time step (s)",
+    "Simulation time step (s)",
     options=[0.1, 0.2, 0.5, 1.0, 2.0],
-    value=0.5
+    value=0.1
+)
+
+st.sidebar.header("5. Controller Test")
+
+endpoint_protection = st.sidebar.toggle(
+    "Endpoint protection",
+    value=False,
+    help=(
+        "OFF: observe PI controller behaviour alone. "
+        "ON: reduce a proposed dose if it would cross the target."
+    )
 )
 
 # ==================================================
-# SIMULATION BUTTON
+# VALIDATION
+# ==================================================
+
+if initial_water >= tank_capacity:
+    st.error("Initial water volume must be below reference capacity.")
+    st.stop()
+
+# ==================================================
+# RUN SIMULATION
 # ==================================================
 
 if st.button("Run Batch Neutralization Simulation", type="primary"):
-
-    # ----------------------------------------------
-    # INITIAL CONDITIONS
-    # ----------------------------------------------
 
     volume = 0.0
     acid_moles = 0.0
@@ -200,16 +204,16 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
 
     records = []
 
-    def current_pH():
+    def get_pH():
         if volume <= 0:
             return 7.0
 
-        ca = acid_moles / volume
-        cna = sodium_moles / volume
+        return calculate_pH(
+            acid_moles / volume,
+            sodium_moles / volume
+        )
 
-        return calculate_pH(ca, cna)
-
-    def save_record(stage, pump_output=0.0):
+    def save_record(stage, output=0.0):
         ca = acid_moles / volume if volume > 0 else 0.0
         cna = sodium_moles / volume if volume > 0 else 0.0
 
@@ -219,65 +223,62 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
             "Volume (L)": volume,
             "Acid concentration (mol/L)": ca,
             "Sodium concentration (mol/L)": cna,
-            "pH": current_pH(),
-            "Base pump output (%)": pump_output * 100
+            "pH": get_pH(),
+            "Base pump output (%)": output * 100
         })
 
     save_record("Initial")
 
-    # ==============================================
+    # --------------------------------------------------
     # STAGE 1: WATER FILLING
-    # ==============================================
+    # --------------------------------------------------
 
     while volume < initial_water:
+        step = min(dt, (initial_water - volume) / water_flow)
 
-        step_time = min(
-            dt,
-            (initial_water - volume) / water_flow
-        )
-
-        volume += water_flow * step_time
-        time += step_time
+        volume += water_flow * step
+        time += step
 
         save_record("Water filling")
 
-    # ==============================================
+    # --------------------------------------------------
     # STAGE 2: ACID ADDITION
-    # ==============================================
+    # --------------------------------------------------
 
     acid_time = 0.0
 
     while acid_time < acid_duration:
+        step = min(dt, acid_duration - acid_time)
+        added_volume = acid_flow * step
 
-        step_time = min(dt, acid_duration - acid_time)
+        volume += added_volume
+        acid_moles += added_volume * acid_concentration
 
-        acid_volume = acid_flow * step_time
-
-        volume += acid_volume
-        acid_moles += acid_volume * acid_concentration
-
-        acid_time += step_time
-        time += step_time
+        acid_time += step
+        time += step
 
         save_record("Acid addition")
 
-    initial_pH = current_pH()
+    initial_pH = get_pH()
     volume_after_acid = volume
+    neutralization_start_time = time
 
-    # ==============================================
-    # STAGE 3: PI-CONTROLLED BASE ADDITION
-    # ==============================================
+    # --------------------------------------------------
+    # STAGE 3: PI-CONTROLLED NEUTRALIZATION
+    # --------------------------------------------------
+
+    reached_setpoint = False
+    endpoint_used = False
+    stopped_reason = "Maximum simulation time reached"
 
     neutralization_time = 0.0
-    reached_setpoint = False
-    endpoint_protected = False
 
     while neutralization_time < control_duration:
 
-        measured_pH = current_pH()
+        measured_pH = get_pH()
         error = target_pH - measured_pH
 
-        # PI controller before integration
+        # PI calculation
         raw_output = kp * error + ki * integral_error
         output = np.clip(raw_output, 0.0, 1.0)
 
@@ -289,155 +290,174 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
         ):
             integral_error += error * dt
 
-        # Recalculate PI output
         raw_output = kp * error + ki * integral_error
         output = np.clip(raw_output, 0.0, 1.0)
 
-        # Stop if controller has no corrective action
         if output <= 0:
+            stopped_reason = "PI controller output reached zero"
             break
 
-        step_time = min(dt, control_duration - neutralization_time)
+        step = min(dt, control_duration - neutralization_time)
 
-        requested_base_volume = (
-            output * base_flow_max * step_time
-        )
+        proposed_dose = output * base_flow_max * step
 
-        if requested_base_volume <= 0:
+        if proposed_dose <= 0:
+            stopped_reason = "No further base dose requested"
             break
 
-        # Predict pH after the proposed base dose
-        predicted_volume = volume + requested_base_volume
-        predicted_sodium = (
-            sodium_moles
-            + requested_base_volume * base_concentration
-        )
+        # Optional numerical endpoint protection
+        if endpoint_protection:
 
-        predicted_pH = calculate_pH(
-            acid_moles / predicted_volume,
-            predicted_sodium / predicted_volume
-        )
-
-        # ------------------------------------------
-        # ENDPOINT PROTECTION
-        # ------------------------------------------
-
-        if measured_pH < target_pH <= predicted_pH:
-
-            # Find the fractional base dose that reaches
-            # the setpoint using bisection.
-            low_dose = 0.0
-            high_dose = requested_base_volume
-
-            for _ in range(60):
-                mid_dose = (low_dose + high_dose) / 2
-
-                test_volume = volume + mid_dose
-                test_sodium = (
-                    sodium_moles
-                    + mid_dose * base_concentration
-                )
-
-                test_pH = calculate_pH(
-                    acid_moles / test_volume,
-                    test_sodium / test_volume
-                )
-
-                if test_pH < target_pH:
-                    low_dose = mid_dose
-                else:
-                    high_dose = mid_dose
-
-            final_dose = (low_dose + high_dose) / 2
-
-            volume += final_dose
-            sodium_moles += final_dose * base_concentration
-
-            # Fraction of the controller step used
-            fraction = (
-                final_dose / requested_base_volume
-                if requested_base_volume > 0 else 0
+            proposed_volume = volume + proposed_dose
+            proposed_sodium = (
+                sodium_moles + proposed_dose * base_concentration
             )
 
-            actual_step_time = step_time * fraction
+            proposed_pH = calculate_pH(
+                acid_moles / proposed_volume,
+                proposed_sodium / proposed_volume
+            )
 
-            time += actual_step_time
-            neutralization_time += actual_step_time
+            if measured_pH < target_pH <= proposed_pH:
 
-            save_record("Neutralization", output)
+                low, high = 0.0, proposed_dose
 
-            reached_setpoint = True
-            endpoint_protected = True
-            break
+                for _ in range(60):
+                    mid = (low + high) / 2
 
-        # Normal base addition
-        volume += requested_base_volume
-        sodium_moles += (
-            requested_base_volume * base_concentration
-        )
+                    test_volume = volume + mid
+                    test_sodium = (
+                        sodium_moles + mid * base_concentration
+                    )
 
-        time += step_time
-        neutralization_time += step_time
+                    test_pH = calculate_pH(
+                        acid_moles / test_volume,
+                        test_sodium / test_volume
+                    )
+
+                    if test_pH < target_pH:
+                        low = mid
+                    else:
+                        high = mid
+
+                final_dose = (low + high) / 2
+
+                fraction = final_dose / proposed_dose
+
+                volume += final_dose
+                sodium_moles += final_dose * base_concentration
+
+                actual_step = step * fraction
+                time += actual_step
+                neutralization_time += actual_step
+
+                save_record("Neutralization", output)
+
+                reached_setpoint = True
+                endpoint_used = True
+                stopped_reason = "Numerical endpoint protection reached target"
+                break
+
+        # Normal PI-controlled base addition
+        volume += proposed_dose
+        sodium_moles += proposed_dose * base_concentration
+
+        time += step
+        neutralization_time += step
 
         save_record("Neutralization", output)
 
-        if abs(current_pH() - target_pH) <= 0.02:
-            reached_setpoint = True
-            break
-
-    # ==============================================
+    # --------------------------------------------------
     # RESULTS
-    # ==============================================
+    # --------------------------------------------------
 
     df = pd.DataFrame(records)
 
-    final_pH = current_pH()
+    final_pH = get_pH()
     final_volume = volume
-    base_volume_added = final_volume - volume_after_acid
+    base_added = final_volume - volume_after_acid
+
+    neutral_df = df[df["Stage"] == "Neutralization"].copy()
+
+    if not neutral_df.empty:
+        neutral_df["Elapsed neutralization time (s)"] = (
+            neutral_df["Time (s)"] - neutralization_start_time
+        )
+
+        peak_pH = neutral_df["pH"].max()
+        overshoot = max(0.0, peak_pH - target_pH)
+
+        final_error = target_pH - final_pH
+
+        tolerance = 0.02
+        within_band = np.abs(neutral_df["pH"] - target_pH) <= tolerance
+
+        settling_time = None
+
+        for i in range(len(neutral_df)):
+            if within_band.iloc[i:].all():
+                settling_time = neutral_df[
+                    "Elapsed neutralization time (s)"
+                ].iloc[i]
+                break
+    else:
+        peak_pH = initial_pH
+        overshoot = 0.0
+        final_error = target_pH - final_pH
+        settling_time = None
 
     st.success("Simulation completed.")
 
-    if reached_setpoint:
-        st.success(
-            "Target pH reached within the simulation's "
-            "endpoint protection."
+    if endpoint_used:
+        st.info(
+            "Endpoint protection was used. This result is not "
+            "a PI-only controller result."
         )
     else:
-        st.warning(
-            "Target pH was not reached within the selected "
-            "neutralization time. Check pump capacity and "
-            "controller settings."
+        st.info(
+            "Endpoint protection was not used. The response "
+            "shows the PI controller's simulated behaviour."
         )
 
-    if endpoint_protected:
-        st.info(
-            "The final base dose was reduced numerically to "
-            "avoid stepping past the target pH. This is not "
-            "a physical pump or sensor feature."
-        )
+    st.write("**Stopping condition:**", stopped_reason)
 
     if final_volume > tank_capacity:
         st.warning(
-            "The simulated volume exceeds the reference tank "
-            "capacity. The model does not simulate overflow."
+            "Final simulated volume exceeds the reference tank capacity. "
+            "Overflow is not modelled."
         )
 
-    # ==============================================
+    # --------------------------------------------------
     # PERFORMANCE METRICS
-    # ==============================================
+    # --------------------------------------------------
 
-    st.subheader("Process Performance")
+    st.subheader("Controller Performance")
 
     c1, c2, c3, c4 = st.columns(4)
 
     c1.metric("Initial pH", f"{initial_pH:.3f}")
     c2.metric("Final pH", f"{final_pH:.3f}")
-    c3.metric("Final volume", f"{final_volume:.3f} L")
-    c4.metric("Base added", f"{base_volume_added:.3f} L")
+    c3.metric("Peak pH", f"{peak_pH:.3f}")
+    c4.metric("Overshoot", f"{overshoot:.3f} pH")
 
-    # ==============================================
+    c5, c6, c7, c8 = st.columns(4)
+
+    c5.metric(
+        "Final error",
+        f"{final_error:.3f} pH"
+    )
+
+    c6.metric(
+        "Settling time",
+        f"{settling_time:.1f} s" if settling_time is not None else "Not settled"
+    )
+
+    c7.metric("Final volume", f"{final_volume:.3f} L")
+    c8.metric("Base added", f"{base_added:.3f} L")
+
+    # --------------------------------------------------
     # PROCESS SUMMARY
-    # ==============================================
+    # --------------------------------------------------
 
     st.subheader("Process Summary")
 
@@ -452,31 +472,29 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
             "Target pH",
             "Final acid concentration",
             "Final sodium concentration",
-            "Neutralization time"
+            "Neutralization time",
+            "Endpoint protection"
         ],
         "Value": [
             f"{initial_water:.3f} L",
             f"{volume_after_acid - initial_water:.3f} L",
-            f"{base_volume_added:.3f} L",
+            f"{base_added:.3f} L",
             f"{final_volume:.3f} L",
             f"{initial_pH:.4f}",
             f"{final_pH:.4f}",
             f"{target_pH:.2f}",
             f"{acid_moles / volume:.6f} mol/L",
             f"{sodium_moles / volume:.6f} mol/L",
-            f"{neutralization_time:.1f} s"
+            f"{neutralization_time:.1f} s",
+            "ON" if endpoint_protection else "OFF"
         ]
     })
 
-    st.dataframe(
-        summary,
-        use_container_width=True,
-        hide_index=True
-    )
+    st.dataframe(summary, use_container_width=True, hide_index=True)
 
-    # ==============================================
+    # --------------------------------------------------
     # GRAPH 1: pH RESPONSE
-    # ==============================================
+    # --------------------------------------------------
 
     st.subheader("1. pH Response")
 
@@ -498,13 +516,8 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
         line=dict(dash="dash", width=2)
     ))
 
-    acid_end_time = df.loc[
-        df["Stage"] == "Acid addition",
-        "Time (s)"
-    ].max()
-
     fig1.add_vline(
-        x=acid_end_time,
+        x=neutralization_start_time,
         line_dash="dot",
         annotation_text="Start of neutralization"
     )
@@ -513,20 +526,14 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
         xaxis_title="Time (seconds)",
         yaxis_title="pH",
         hovermode="x unified",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0
-        )
+        legend=dict(orientation="h", y=1.02)
     )
 
     st.plotly_chart(fig1, use_container_width=True)
 
-    # ==============================================
+    # --------------------------------------------------
     # GRAPH 2: BASE PUMP OUTPUT
-    # ==============================================
+    # --------------------------------------------------
 
     st.subheader("2. Base Pump Controller Output")
 
@@ -536,20 +543,20 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
         x=df["Time (s)"],
         y=df["Base pump output (%)"],
         mode="lines",
-        name="Base pump output"
+        name="PI output"
     ))
 
     fig2.update_layout(
         xaxis_title="Time (seconds)",
-        yaxis_title="Pump output (%)",
+        yaxis_title="Base pump output (%)",
         yaxis_range=[0, 105]
     )
 
     st.plotly_chart(fig2, use_container_width=True)
 
-    # ==============================================
+    # --------------------------------------------------
     # GRAPH 3: TANK VOLUME
-    # ==============================================
+    # --------------------------------------------------
 
     st.subheader("3. Tank Volume")
 
@@ -559,7 +566,7 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
         x=df["Time (s)"],
         y=df["Volume (L)"],
         mode="lines",
-        name="Tank liquid volume"
+        name="Liquid volume"
     ))
 
     fig3.add_hline(
@@ -570,14 +577,14 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
 
     fig3.update_layout(
         xaxis_title="Time (seconds)",
-        yaxis_title="Liquid volume (L)"
+        yaxis_title="Volume (L)"
     )
 
     st.plotly_chart(fig3, use_container_width=True)
 
-    # ==============================================
+    # --------------------------------------------------
     # GRAPH 4: CHEMICAL CONCENTRATIONS
-    # ==============================================
+    # --------------------------------------------------
 
     st.subheader("4. Chemical Concentrations")
 
@@ -605,17 +612,13 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
 
     st.plotly_chart(fig4, use_container_width=True)
 
-    # ==============================================
-    # SIMULATION DATA
-    # ==============================================
+    # --------------------------------------------------
+    # DATA TABLE AND DOWNLOAD
+    # --------------------------------------------------
 
     st.subheader("Simulation Data")
 
-    st.dataframe(
-        df,
-        use_container_width=True,
-        hide_index=True
-    )
+    st.dataframe(df, use_container_width=True, hide_index=True)
 
     st.download_button(
         "Download simulation results (CSV)",
@@ -626,8 +629,8 @@ if st.button("Run Batch Neutralization Simulation", type="primary"):
 
 else:
     st.info(
-        "Adjust the process parameters in the sidebar, "
-        "then click Run Batch Neutralization Simulation."
+        "Adjust the process parameters and click "
+        "'Run Batch Neutralization Simulation'."
     )
 
 st.divider()
@@ -636,5 +639,5 @@ st.caption(
     "Assumptions: perfectly mixed batch tank, no continuous outlet, "
     "no overflow simulation, ideal formic acid/NaOH equilibrium, "
     "approximately 25°C, and instantaneous pump response. "
-    "The reference tank capacity is not used to limit the model."
+    "Pump and chemical parameters require laboratory calibration."
 )
